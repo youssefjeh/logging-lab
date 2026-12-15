@@ -1,0 +1,30 @@
+name: logging-fluent-bit
+defaultNamespace: logging
+
+namespaceLabels:
+  pod-security.kubernetes.io/enforce: privileged
+
+helm:
+  repo: https://fluent.github.io/helm-charts
+  chart: fluent-bit
+  version: "0.59.0"
+  releaseName: fluent-bit
+  valuesFiles:
+    - ../values.yaml
+
+# Ne pas démarrer Fluent Bit avant que Vector soit prêt
+dependsOn:
+  - name: logging-vector
+
+targetCustomizations:
+  - name: lab-a
+    clusterSelector:
+      matchLabels:
+        site: lab-a
+  - name: lab-b
+    clusterSelector:
+      matchLabels:
+        site: lab-b
+  - name: default
+    clusterSelector: {}
+    doNotDeploy: true

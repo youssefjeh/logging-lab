@@ -1,0 +1,37 @@
+name: logging-vector
+defaultNamespace: logging
+
+helm:
+  repo: https://helm.vector.dev
+  chart: vector
+  version: "0.64.0"          # la version donnée par : helm search repo vector/vector
+  releaseName: vector
+  valuesFiles:
+    - ../values.yaml            # config commune à tous les sites
+
+# Valeurs par site. La 1re entrée qui correspond gagne.
+targetCustomizations:
+  - name: lab-a
+    clusterSelector:
+      matchLabels:
+        site: lab-a
+    helm:
+      values:
+        env:
+          - name: SITE
+            value: lab-a
+
+  - name: lab-b
+    clusterSelector:
+      matchLabels:
+        site: lab-b
+    helm:
+      values:
+        env:
+          - name: SITE
+            value: lab-b
+
+  # Filet de sécurité : tout cluster sans label site connu -> on ne déploie rien
+  - name: default
+    clusterSelector: {}
+    doNotDeploy: true

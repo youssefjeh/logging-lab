@@ -1,0 +1,12 @@
+apiVersion: fleet.cattle.io/v1alpha1
+kind: GitRepo
+metadata:
+  name: logging-lab
+  namespace: fleet-local          # fleet-local = déployer sur le cluster local
+spec:
+  repo: https://github.com/youssefjeh/logging-lab.git
+  branch: main
+  pollingInterval: 30s
+  paths:
+    - vector/fleet
+    - fluent-bit/fleet

@@ -43,6 +43,7 @@ customConfig:
       type: remap
       inputs: [fluent_bit]
       source: |
+        .site = get_env_var("SITE") ?? "unknown"
         ns = string(.kubernetes.namespace_name) ?? ""
         if exists(.log_type) {
           .kind = "app_file"            # vient du sidecar
