@@ -21,6 +21,7 @@ mettre en place en entreprise.
 8. [Étape 5 — Le sidecar : les logs écrits dans des fichiers](#étape-5--le-sidecar--les-logs-écrits-dans-des-fichiers)
 9. [Étape 6 — Vector : tri et routage centralisés](#étape-6--vector--tri-et-routage-centralisés)
 10. [Étape 7 — Tests de panne : ne perdre aucun log](#étape-7--tests-de-panne--ne-perdre-aucun-log)
+11. [Étape 8 — Fleet : déploiement GitOps et targetCustomizations](#étape-8--fleet--déploiement-gitops-et-targetcustomizations)
 11. [Tableau récapitulatif : outil → problème → solution](#tableau-récapitulatif--outil--problème--solution)
 12. [Pièges rencontrés](#pièges-rencontrés)
 13. [Redéployer le lab de zéro (nouvelle session)](#redéployer-le-lab-de-zéro-nouvelle-session)
@@ -77,7 +78,8 @@ mettre en place en entreprise.
 | StorageClass | `local-path` (rancher/local-path-provisioner v0.0.30) |
 | Kafka | `apache/kafka:3.9.0` (KRaft, 1 broker) |
 | Fluent Bit | chart `fluent/fluent-bit` **0.59.0**, image **5.2.1** |
-| Vector | chart `vector/vector` (version : *à compléter avec `helm list -n logging`*), Vector **0.64.0** |
+| Vector | chart `vector/vector` **0.64.0**, image `0.64.0-distroless-libc` |
+| Fleet | chart `fleet/fleet` (standalone, sans Rancher) — version : `helm list -n cattle-fleet-system` |
 
 > ⚠️ Différence avec un cluster RKE2 : sur **kubeadm**, le kubelet écrit dans **journald**.
 > Sur **RKE2**, il écrit dans un fichier (`/var/lib/rancher/rke2/agent/logs/kubelet.log`).
@@ -89,6 +91,7 @@ mettre en place en entreprise.
 ```
 logging-lab/
 ├── README.md
+├── redeploy.sh               # recrée tout le lab dans une nouvelle session
 ├── check-trx.sh              # script de vérification : détecte les logs perdus
 ├── apps/                     # applis de test (namespace demo)
 │   ├── kustomization.yaml
@@ -102,11 +105,19 @@ logging-lab/
 │   └── kafka.yaml
 ├── fluent-bit/               # collecteur (namespace logging)
 │   ├── namespace.yaml
-│   └── values.yaml
+│   ├── values.yaml           # config commune à tous les sites
+│   └── fleet/
+│       └── fleet.yaml        # bundle Fleet : chart, version, valeurs par site
 ├── vector/                   # agrégateur
-│   └── values.yaml
-└── fleet/                    # GitOps (étape 8, à venir)
+│   ├── values.yaml
+│   └── fleet/
+│       └── fleet.yaml
+└── fleet/
+    └── gitrepo.yaml          # dit à Fleet quel repo / quels dossiers surveiller
 ```
+
+> Kafka et les applis de test restent déployés à la main (`kubectl apply -k`) ;
+> la stack de logs (Vector + Fluent Bit) est déployée par **Fleet**.
 
 ---
 
@@ -476,6 +487,166 @@ Il faut **prouver** qu'on ne perd rien.
 
 ---
 
+## Étape 8 — Fleet : déploiement GitOps et targetCustomizations
+
+**Outil :** Fleet (chart `fleet/fleet`, mode **standalone** sans Rancher) + un `GitRepo`.
+
+**Problématique :**
+- Installer à la main avec `helm install` : personne ne sait exactement ce qui tourne, rien n'est tracé.
+- Plusieurs sites/clusters avec des valeurs différentes → risque de dériver et d'oublier un cluster.
+
+**Solution : GitOps.** Fleet surveille le repo Git et aligne le cluster sur la branche `main`.
+
+| À la main (`helm install`) | GitOps avec Fleet |
+|---|---|
+| Quelqu'un lance une commande | Fleet surveille Git en continu (`pollingInterval: 30s`) |
+| Pas de vérité unique | **Git = la vérité** |
+| Une config par cluster, gérée à la main | **Un `fleet.yaml`** + `targetCustomizations` par site |
+
+### Vocabulaire Fleet
+
+| Objet | Rôle |
+|---|---|
+| **GitRepo** | « surveille ce repo, cette branche, ces dossiers (`paths`) » |
+| **Bundle** | un dossier qui contient un `fleet.yaml` = une unité de déploiement (ici `logging-vector`, `logging-fluent-bit`) |
+| **Cluster** (Fleet) | un cluster enregistré dans Fleet ; en standalone, le cluster lui-même s'appelle **`local`** (namespace `fleet-local`) |
+| **BundleDeployment** | un bundle appliqué sur un cluster donné |
+| **targetCustomizations** | valeurs différentes selon le cluster ciblé |
+
+### Installation de Fleet
+
+```bash
+helm repo add fleet https://rancher.github.io/fleet-helm-charts/ && helm repo update
+helm -n cattle-fleet-system install --create-namespace --wait fleet-crd fleet/fleet-crd
+helm -n cattle-fleet-system install --create-namespace --wait fleet fleet/fleet
+kubectl get clusters.fleet.cattle.io -n fleet-local          # cluster "local"
+```
+
+### Simuler 2 sites sur 1 cluster
+
+On met un **label** sur le cluster Fleet, et les `targetCustomizations` choisissent les valeurs selon ce label :
+```bash
+kubectl label clusters.fleet.cattle.io local -n fleet-local site=lab-a
+```
+Vector ajoute le site à chaque log (1ʳᵉ ligne de `classify`) :
+```
+.site = get_env_var("SITE") ?? "unknown"
+```
+
+### `vector/fleet/fleet.yaml` (principe)
+
+```yaml
+name: logging-vector              # nom fixe du bundle (utilisé par dependsOn)
+defaultNamespace: logging
+helm:
+  repo: https://helm.vector.dev
+  chart: vector
+  version: "0.64.0"
+  releaseName: vector
+  valuesFiles:
+    - ../values.yaml              # config commune (dossier parent)
+targetCustomizations:             # 1re entrée qui correspond = gagnante
+  - name: lab-a
+    clusterSelector: {matchLabels: {site: lab-a}}
+    helm: {values: {env: [{name: SITE, value: lab-a}]}}
+  - name: lab-b
+    clusterSelector: {matchLabels: {site: lab-b}}
+    helm: {values: {env: [{name: SITE, value: lab-b}]}}
+  - name: default                 # filet de sécurité
+    clusterSelector: {}
+    doNotDeploy: true
+```
+
+`fluent-bit/fleet/fleet.yaml` suit le même modèle, avec en plus :
+- `namespaceLabels: pod-security.kubernetes.io/enforce: privileged` (label posé par Fleet sur le namespace) ;
+- `dependsOn: - name: logging-vector` → Fluent Bit n'est déployé **qu'une fois Vector prêt**
+  (on avait appris l'ordre « Vector d'abord » à l'étape 6 : Fleet le garantit).
+
+### `fleet/gitrepo.yaml`
+
+```yaml
+apiVersion: fleet.cattle.io/v1alpha1
+kind: GitRepo
+metadata:
+  name: logging-lab
+  namespace: fleet-local
+spec:
+  repo: https://github.com/youssefjeh/logging-lab.git
+  branch: main
+  pollingInterval: 30s
+  paths:
+    - vector/fleet
+    - fluent-bit/fleet
+```
+
+### Bascule « manuel → Fleet »
+
+Fleet ne reprend pas une release Helm installée par quelqu'un d'autre → on la supprime d'abord :
+```bash
+helm uninstall fluent-bit vector -n logging     # le PVC de Vector et l'état de Fluent Bit (hostPath) restent
+git add . && git commit -m "etape 8: Fleet" && git push
+kubectl apply -f fleet/gitrepo.yaml
+```
+
+**Vérification :**
+```bash
+kubectl get gitrepo,bundles -n fleet-local      # 2/2, bundles 1/1
+helm list -n logging                             # releases recréées par Fleet
+kubectl exec -n kafka kafka-0 -- /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic logs-app --max-messages 20 2>/dev/null \
+  | grep -o '"site":"[a-z-]*"' | sort | uniq -c
+```
+
+On a observé dans le `GitRepo` :
+`WaitingForDependency ... logging-vector` → puis `daemonset fluent-bit [progressing]` → puis `2/2`.
+
+### Expériences
+
+| Expérience | Commande | Résultat observé |
+|---|---|---|
+| Site `lab-a` | label `site=lab-a` | 20/20 messages `"site":"lab-a"` ✅ |
+| Passage en `lab-b` | `label ... site=lab-b --overwrite` | Vector redémarre seul, messages `"site":"lab-b"` ✅ (aucune commande Helm) |
+| **Retrait du label** | `label ... site-` | **Fleet désinstalle Vector et Fluent Bit** ⚠️ |
+| Remise du label + `check-trx.sh` | `label ... site=lab-a` | tout revient, **aucun trou** ✅ |
+
+### Pourquoi le retrait du label a tout supprimé
+
+Sans label, `lab-a` et `lab-b` ne correspondent plus ; seule l'entrée `default`
+(`clusterSelector: {}` = tous les clusters) correspond, avec `doNotDeploy: true`.
+Pour Fleet, ce cluster ne doit **rien** avoir → il **désinstalle**.
+
+> ⚠️ **Dans Fleet, « ne plus rien cibler » = « supprimer »**, pas « ne rien toucher ».
+> Une faute de frappe dans un label, un chemin du GitRepo ou un nom de cluster peut faire
+> disparaître la stack de logs en production. (Même piège que dans le projet de référence.)
+
+### Pourquoi aucun log n'a été perdu pendant la suppression
+
+- L'état de Fluent Bit (fichiers `.db` = positions de lecture, buffer) est sur le **node**
+  (`/var/lib/fluent-bit`, hostPath), pas dans le pod → les nouveaux pods reprennent où les anciens s'étaient arrêtés.
+- Les logs ont attendu sur le disque : `/var/log/containers/*.log` existe toujours sans Fluent Bit.
+- Le PVC de Vector n'est pas supprimé par `helm uninstall` (PVC de StatefulSet).
+- ⚠️ Limite : le kubelet **fait tourner** ces fichiers (≈ 10 Mo, 5 fichiers par défaut) :
+  une absence très longue de Fluent Bit ferait perdre les plus anciens.
+
+### `clusterSelector` ou `clusterName` ?
+
+| | `clusterSelector` (le lab) | `clusterName` (projet réel : `clusterName: c-lab-a`) |
+|---|---|---|
+| Cible | les clusters qui ont **un label** | **un cluster précis**, par son nom Fleet (dans Rancher : `c-xxxxx`) |
+| Avantage | 1 règle pour plusieurs clusters | impossible de viser le mauvais cluster |
+| Risque | label oublié/retiré → plus ciblé | cluster recréé avec un autre ID → plus ciblé |
+
+Variante vue dans le projet réel : `kustomize: dir: s1` au lieu de `helm: values:` →
+même principe, mais on applique un **overlay Kustomize** différent par site.
+
+**À retenir :**
+- **DaemonSet** = 1 pod par node (3 nodes → 3 Fluent Bit) ; **StatefulSet `replicas: 1`** = 1 seul Vector.
+- `dependsOn` garantit l'ordre de déploiement.
+- Le `GitRepo` doit pouvoir lire le repo : public pour le lab, sinon `clientSecretName` (token).
+- Le filet `doNotDeploy: true` protège contre un déploiement non prévu… mais il **supprime** aussi.
+
+---
+
 ## Tableau récapitulatif : outil → problème → solution
 
 | # | Outil | Problématique | Solution |
@@ -488,6 +659,7 @@ Il faut **prouver** qu'on ne perd rien.
 | 5 | Sidecar Fluent Bit | Logs métier écrits dans des fichiers | Lire les fichiers → stdout JSON + `log_type` |
 | 6 | Vector | Tri centralisé par champ, plusieurs topics | `remap` (VRL) + `route` + 1 sink par topic |
 | 7 | Tests de panne | Prouver qu'on ne perd rien | `check-trx.sh` ; fix `message_timeout_ms: 0` |
+| 8 | Fleet (GitOps) | Déploiements manuels, config différente par site | `GitRepo` + `fleet.yaml` + `targetCustomizations` + `dependsOn` |
 
 ---
 
@@ -504,43 +676,36 @@ Il faut **prouver** qu'on ne perd rien.
 | Route sans consommateur pour `_unmatched` | Événements jetés en silence | `reroute_unmatched: false` |
 | librdkafka `message.timeout.ms` = 5 min | Logs perdus si Kafka est down > 5 min | `message_timeout_ms: 0` + petite file mémoire |
 | Token GitHub | Demandé à chaque push | `credential.helper cache` ; jamais dans le repo |
+| Release Helm installée à la main | Fleet n'arrive pas à déployer | `helm uninstall` avant d'appliquer le GitRepo |
+| Label de site retiré / faux | Fleet **désinstalle** la stack | Vérifier labels et `paths` avant chaque push ; garder Fluent Bit en hostPath |
+| Ordre Vector / Fluent Bit | Erreurs et retard au démarrage | `dependsOn: - name: logging-vector` |
 
 ---
 
 ## Redéployer le lab de zéro (nouvelle session)
 
+Tout est dans `redeploy.sh` :
+
 ```bash
-git clone https://github.com/<toi>/logging-lab.git && cd logging-lab
-
-# 1. Stockage
-kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.30/deploy/local-path-storage.yaml
-kubectl patch storageclass local-path -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
-
-# 2. Kafka + topics
-kubectl apply -k kafka/
-kubectl wait pod/kafka-0 -n kafka --for=condition=Ready --timeout=180s
-for t in logs-app logs-audit logs-cluster; do
-  kubectl exec -n kafka kafka-0 -- /opt/kafka/bin/kafka-topics.sh \
-    --bootstrap-server localhost:9092 --create --topic $t --partitions 3 --replication-factor 1
-done
-
-# 3. Vector (avant Fluent Bit)
-kubectl apply -f fluent-bit/namespace.yaml          # crée le namespace logging
-helm repo add vector https://helm.vector.dev
-helm repo add fluent https://fluent.github.io/helm-charts
-helm repo update
-helm upgrade --install vector vector/vector -n logging -f vector/values.yaml
-kubectl wait pod/vector-0 -n logging --for=condition=Ready --timeout=180s
-
-# 4. Fluent Bit
-helm upgrade --install fluent-bit fluent/fluent-bit --version 0.59.0 -n logging -f fluent-bit/values.yaml
-
-# 5. Applis de test
-kubectl apply -k apps/
-
-# 6. Vérification (après ~1 min)
-./check-trx.sh
+git clone https://github.com/youssefjeh/logging-lab.git && cd logging-lab
+git config credential.helper 'cache --timeout=7200'
+chmod +x redeploy.sh check-trx.sh
+./redeploy.sh
+sleep 60 && ./check-trx.sh        # compteur qui repart de 1, aucun TROU
 ```
+
+Ce que fait le script, dans l'ordre :
+
+| # | Action | Comment |
+|---|---|---|
+| 1 | StorageClass `local-path` | `kubectl apply` + annotation « default » |
+| 2 | Kafka + 3 topics | `kubectl apply -k kafka/` + `kafka-topics.sh --if-not-exists` |
+| 3 | Fleet | `helm install fleet-crd` puis `fleet` |
+| 4 | Label de site | `kubectl label clusters.fleet.cattle.io local site=lab-a` |
+| 5 | GitRepo | `kubectl apply -f fleet/gitrepo.yaml` → **Fleet installe Vector puis Fluent Bit** |
+| 6 | Applis de test | `kubectl apply -k apps/` |
+
+> On n'installe plus Vector et Fluent Bit à la main : c'est le travail de Fleet.
 
 ---
 
@@ -555,14 +720,14 @@ kubectl apply -k apps/
 | 3 topics, Kafka interne sans auth | 3 topics, Kafka externe en **SASL_SSL / SCRAM-SHA-512**, CA dans **Vault** |
 | `message_timeout_ms: 0` | Même correctif (+ `queue.buffering.max.messages: 65536`, limite 4Gi) |
 | 1 cluster | 2 sites × (preprod, prod), **dédoublonnage** entre sites (hash → site propriétaire) |
-| `helm install` à la main | **Fleet** (GitRepo par Rancher, `fleet.yaml` par cluster, `targetCustomizations`) |
+| Fleet standalone, 1 GitRepo, `clusterSelector` sur un label `site` | Fleet dans **chaque Rancher**, 1 dossier par cluster, `targetCustomizations` (label `cluster-display-name`) ; ton projet : `clusterName` + `kustomize: dir` |
 
 ---
 
 ## Prochaines étapes
 
-- [ ] **Étape 8 — Fleet** : déployer tout le lab en GitOps (Fleet standalone), avec
-      `targetCustomizations` pour simuler 2 sites (`lab-a` / `lab-b`).
+- [x] **Étape 8 — Fleet** : stack de logs en GitOps, `targetCustomizations` sur 2 sites simulés.
+- [ ] **Variante Kustomize** : `kustomize: dir: s1/s2` + `clusterName`, comme dans le projet réel.
 - [ ] **Étape 9 (bonus)** — Dédoublonnage entre 2 sites (hash SHA-256 → site propriétaire, transform `dedupe`).
 - [ ] Sécuriser Kafka (SASL_SSL) et passer les secrets par External Secrets / Vault.
 - [ ] Durcir Vector (`runAsNonRoot`, `readOnlyRootFilesystem`, `drop: [ALL]`).

@@ -1,5 +1,9 @@
 #!/bin/bash
+# Recree tout le lab dans une nouvelle session KodeKloud.
+# Kafka + applis : a la main. Vector + Fluent Bit : par Fleet (GitOps).
 set -e
+SITE="${1:-lab-a}"     # usage : ./redeploy.sh [lab-a|lab-b]
+
 echo "== 1. Stockage (local-path)"
 kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.30/deploy/local-path-storage.yaml
 kubectl patch storageclass local-path -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
@@ -9,25 +13,34 @@ kubectl apply -k kafka/
 kubectl rollout status sts/kafka -n kafka --timeout=300s
 for t in logs-app logs-audit logs-cluster; do
   kubectl exec -n kafka kafka-0 -- /opt/kafka/bin/kafka-topics.sh \
-    --bootstrap-server localhost:9092 --create --if-not-exists --topic $t --partitions 3 --replication-factor 1
+    --bootstrap-server localhost:9092 --create --if-not-exists --topic "$t" --partitions 3 --replication-factor 1
 done
 
-echo "== 3. Repos Helm"
-helm repo add vector https://helm.vector.dev 2>/dev/null || true
-helm repo add fluent https://fluent.github.io/helm-charts 2>/dev/null || true
+echo "== 3. Fleet"
+helm repo add fleet https://rancher.github.io/fleet-helm-charts/ 2>/dev/null || true
 helm repo update
+helm upgrade --install -n cattle-fleet-system --create-namespace --wait fleet-crd fleet/fleet-crd
+helm upgrade --install -n cattle-fleet-system --create-namespace --wait fleet fleet/fleet
 
-echo "== 4. Vector (avant Fluent Bit)"
-kubectl apply -f fluent-bit/namespace.yaml
-helm upgrade --install vector vector/vector -n logging -f vector/values.yaml
+echo "== 4. Label de site sur le cluster Fleet 'local' : site=$SITE"
+until kubectl get clusters.fleet.cattle.io local -n fleet-local >/dev/null 2>&1; do
+  echo "   attente de l'enregistrement du cluster local..."; sleep 5
+done
+kubectl label clusters.fleet.cattle.io local -n fleet-local site="$SITE" --overwrite
+
+echo "== 5. GitRepo -> Fleet deploie Vector puis Fluent Bit"
+kubectl apply -f fleet/gitrepo.yaml
+until kubectl get ds fluent-bit -n logging >/dev/null 2>&1; do
+  echo "   attente de Fleet (Vector puis Fluent Bit)..."; sleep 10
+done
 kubectl rollout status sts/vector -n logging --timeout=300s
-
-echo "== 5. Fluent Bit"
-helm upgrade --install fluent-bit fluent/fluent-bit --version 0.59.0 -n logging -f fluent-bit/values.yaml
 kubectl rollout status ds/fluent-bit -n logging --timeout=300s
 
 echo "== 6. Applis de test"
 kubectl apply -k apps/
 kubectl rollout status deploy/app-file -n demo --timeout=300s
 
-echo "== Termine. Lance ./check-trx.sh dans 1 minute."
+echo
+kubectl get gitrepo,bundles -n fleet-local
+echo
+echo "== Termine. Lance : sleep 60 && ./check-trx.sh"
