@@ -22,6 +22,7 @@ mettre en place en entreprise.
 9. [Étape 6 — Vector : tri et routage centralisés](#étape-6--vector--tri-et-routage-centralisés)
 10. [Étape 7 — Tests de panne : ne perdre aucun log](#étape-7--tests-de-panne--ne-perdre-aucun-log)
 11. [Étape 8 — Fleet : déploiement GitOps et targetCustomizations](#étape-8--fleet--déploiement-gitops-et-targetcustomizations)
+12. [Étape 9 — Variante Kustomize : clusterName + overlays s1/s2](#étape-9--variante-kustomize--clustername--overlays-s1s2)
 11. [Tableau récapitulatif : outil → problème → solution](#tableau-récapitulatif--outil--problème--solution)
 12. [Pièges rencontrés](#pièges-rencontrés)
 13. [Redéployer le lab de zéro (nouvelle session)](#redéployer-le-lab-de-zéro-nouvelle-session)
@@ -93,8 +94,11 @@ logging-lab/
 ├── README.md
 ├── redeploy.sh               # recrée tout le lab dans une nouvelle session
 ├── check-trx.sh              # script de vérification : détecte les logs perdus
-├── apps/                     # applis de test (namespace demo)
-│   ├── kustomization.yaml
+├── apps/                     # applis de test (namespace demo) = bundle Fleet "demo-apps"
+│   ├── fleet.yaml            # clusterName -> overlay kustomize (s1 / s2)
+│   ├── kustomization.yaml    # BASE
+│   ├── s1/kustomization.yaml # overlay site lab-a
+│   ├── s2/kustomization.yaml # overlay site lab-b
 │   ├── namespace.yaml
 │   ├── app-stdout.yaml
 │   ├── app-file.yaml         # appli + sidecar logs-shipper
@@ -116,8 +120,8 @@ logging-lab/
     └── gitrepo.yaml          # dit à Fleet quel repo / quels dossiers surveiller
 ```
 
-> Kafka et les applis de test restent déployés à la main (`kubectl apply -k`) ;
-> la stack de logs (Vector + Fluent Bit) est déployée par **Fleet**.
+> Kafka reste déployé à la main (`kubectl apply -k`).
+> Vector, Fluent Bit (Helm) et les applis de test (Kustomize) sont déployés par **Fleet**.
 
 ---
 
@@ -647,6 +651,111 @@ même principe, mais on applique un **overlay Kustomize** différent par site.
 
 ---
 
+## Étape 9 — Variante Kustomize : clusterName + overlays s1/s2
+
+**Outil :** Fleet avec `clusterName` + `kustomize.dir`, sur des **manifestes bruts** (les applis de `apps/`).
+
+**Problématique :** le projet réel n'utilise pas `clusterSelector` + valeurs Helm, mais ce format :
+```yaml
+targetCustomizations:
+  - name: lab-a
+    clusterName: c-lab-a
+    kustomize:
+      dir: s1
+```
+Il faut comprendre comment il fonctionne et comment lire les différences entre sites.
+
+**Solution : Kustomize = une base + des overlays.**
+- **Base** : les manifestes communs (`apps/*.yaml`, listés dans `apps/kustomization.yaml`).
+- **Overlays** (`s1/`, `s2/`) : reprennent la base (`resources: - ..`) et n'ajoutent **que les différences** du site.
+
+| | `s1` (lab-a) | `s2` (lab-b) |
+|---|---|---|
+| Label `site` sur les pods | `lab-a` | `lab-b` |
+| Replicas `app-stdout` | 2 (base) | **3** |
+
+`apps/s1/kustomization.yaml` :
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ..
+labels:
+  - pairs:
+      site: lab-a
+    includeTemplates: true    # label aussi sur les pods
+    includeSelectors: false   # PAS dans les selectors (immuables)
+```
+`apps/s2/kustomization.yaml` : idem avec `site: lab-b` + `replicas: [{name: app-stdout, count: 3}]`.
+
+`apps/fleet.yaml` :
+```yaml
+name: demo-apps
+defaultNamespace: demo
+helm:
+  takeOwnership: true         # adopte les objets créés avant à la main
+targetCustomizations:
+  - name: lab-a
+    clusterName: local        # dans Rancher : l'ID du cluster (c-xxxxx)
+    kustomize:
+      dir: s1
+  - name: lab-b
+    clusterName: c-lab-b      # n'existe pas dans le lab
+    kustomize:
+      dir: s2
+# (option) correctDrift: {enabled: true}
+```
+Et `apps` ajouté aux `paths` de `fleet/gitrepo.yaml`.
+
+**Vérification :**
+```bash
+kubectl kustomize apps/s1                                   # tester un overlay AVANT de pousser
+diff <(kubectl kustomize apps/s1) <(kubectl kustomize apps/s2)   # voir ce qui change entre sites
+kubectl get bundles -n fleet-local                          # demo-apps 1/1
+kubectl get pods -n demo --show-labels                      # site=lab-a
+```
+Résultat observé dans Kafka (les labels des pods sont copiés par Fluent Bit) :
+```
+ 9 "labels":{"app":"app-file","pod-template-hash":"5cbcd464d8","site":"lab-a"}
+11 "labels":{"app":"app-stdout","pod-template-hash":"644dcbf4d8","site":"lab-a"}
+```
+Le `pod-template-hash` a changé : ajouter un label au **template** = rolling update (nouveaux pods).
+
+### Expériences
+
+| Expérience | Action | Résultat |
+|---|---|---|
+| Changer de site **par Git** | `dir: s1` → `dir: s2` dans `fleet.yaml`, commit, push | ~30 s plus tard : 3ᵉ pod `app-stdout`, pods en `site=lab-b` (puis retour à `s1`) |
+| Modification manuelle (**drift**) | `kubectl scale deploy app-stdout -n demo --replicas=5` | Bundle `Modified(1) ... {"spec":{"replicas":2}}`, mais **5 pods restent** |
+| Correction automatique | `correctDrift: {enabled: true}` dans `fleet.yaml` | Fleet remet `replicas: 2` et annule les changements manuels |
+
+### Dérive (drift)
+
+- **Par défaut**, Fleet **détecte** l'écart entre Git et le cluster (`Modified`) mais **ne le corrige pas**.
+- Avec `correctDrift.enabled: true`, il **réapplique Git** : tout changement manuel est annulé.
+- ⚠️ À décider en équipe : un correctif d'urgence fait à la main sera **effacé**. Toute modification
+  doit alors passer par un commit.
+
+### Pourquoi un commit plutôt qu'un `kubectl label`
+
+| `kubectl label` (étape 8) | Commit Git (étape 9) |
+|---|---|
+| Pas d'historique (qui ? quand ? pourquoi ?) | Historique complet |
+| Pas de relecture | Merge request / revue |
+| Retour arrière à la main | `git revert` |
+| Perdu si le cluster est réenregistré | Toujours dans le repo |
+
+**À retenir :**
+- `clusterName` + `kustomize.dir` = le format du projet réel ; Fleet choisit l'overlay **selon le nom du cluster**.
+- **Sans entrée `doNotDeploy`**, un cluster qui ne correspond à aucune entrée reçoit **la base** (sans overlay) —
+  comportement différent de l'étape 8.
+- `includeSelectors: false` : le `selector` d'un Deployment est **immuable** ; l'ancien `commonLabels` le modifiait
+  et faisait échouer l'apply (`field is immutable`).
+- Pour comprendre un projet qu'on découvre :
+  `diff <(kubectl kustomize s1) <(kubectl kustomize s2)`.
+
+---
+
 ## Tableau récapitulatif : outil → problème → solution
 
 | # | Outil | Problématique | Solution |
@@ -660,6 +769,7 @@ même principe, mais on applique un **overlay Kustomize** différent par site.
 | 6 | Vector | Tri centralisé par champ, plusieurs topics | `remap` (VRL) + `route` + 1 sink par topic |
 | 7 | Tests de panne | Prouver qu'on ne perd rien | `check-trx.sh` ; fix `message_timeout_ms: 0` |
 | 8 | Fleet (GitOps) | Déploiements manuels, config différente par site | `GitRepo` + `fleet.yaml` + `targetCustomizations` + `dependsOn` |
+| 9 | Kustomize + `clusterName` | Format du projet réel, différences par site | Base + overlays `s1`/`s2`, `kustomize.dir` ; `correctDrift` contre les modifs manuelles |
 
 ---
 
@@ -679,6 +789,8 @@ même principe, mais on applique un **overlay Kustomize** différent par site.
 | Release Helm installée à la main | Fleet n'arrive pas à déployer | `helm uninstall` avant d'appliquer le GitRepo |
 | Label de site retiré / faux | Fleet **désinstalle** la stack | Vérifier labels et `paths` avant chaque push ; garder Fluent Bit en hostPath |
 | Ordre Vector / Fluent Bit | Erreurs et retard au démarrage | `dependsOn: - name: logging-vector` |
+| Label ajouté aux selectors | `field is immutable` à l'apply | `labels:` avec `includeSelectors: false` (pas `commonLabels`) |
+| Modif manuelle sur un objet géré par Fleet | Bundle `Modified`, l'écart reste | Corriger dans Git, ou `correctDrift: {enabled: true}` |
 
 ---
 
@@ -703,9 +815,9 @@ Ce que fait le script, dans l'ordre :
 | 3 | Fleet | `helm install fleet-crd` puis `fleet` |
 | 4 | Label de site | `kubectl label clusters.fleet.cattle.io local site=lab-a` |
 | 5 | GitRepo | `kubectl apply -f fleet/gitrepo.yaml` → **Fleet installe Vector puis Fluent Bit** |
-| 6 | Applis de test | `kubectl apply -k apps/` |
+| 6 | Applis de test | déployées par **Fleet** (bundle `demo-apps`, overlay `s1`) |
 
-> On n'installe plus Vector et Fluent Bit à la main : c'est le travail de Fleet.
+> On n'installe plus Vector, Fluent Bit ni les applis à la main : c'est le travail de Fleet.
 
 ---
 
@@ -727,7 +839,7 @@ Ce que fait le script, dans l'ordre :
 ## Prochaines étapes
 
 - [x] **Étape 8 — Fleet** : stack de logs en GitOps, `targetCustomizations` sur 2 sites simulés.
-- [ ] **Variante Kustomize** : `kustomize: dir: s1/s2` + `clusterName`, comme dans le projet réel.
-- [ ] **Étape 9 (bonus)** — Dédoublonnage entre 2 sites (hash SHA-256 → site propriétaire, transform `dedupe`).
+- [x] **Étape 9 — Variante Kustomize** : `clusterName` + `kustomize.dir: s1/s2`, dérive et `correctDrift`.
+- [ ] **Étape 10 (bonus)** — Dédoublonnage entre 2 sites (hash SHA-256 → site propriétaire, transform `dedupe`).
 - [ ] Sécuriser Kafka (SASL_SSL) et passer les secrets par External Secrets / Vault.
 - [ ] Durcir Vector (`runAsNonRoot`, `readOnlyRootFilesystem`, `drop: [ALL]`).

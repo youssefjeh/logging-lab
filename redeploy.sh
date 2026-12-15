@@ -1,6 +1,6 @@
 #!/bin/bash
 # Recree tout le lab dans une nouvelle session KodeKloud.
-# Kafka + applis : a la main. Vector + Fluent Bit : par Fleet (GitOps).
+# Kafka : a la main. Vector, Fluent Bit et applis : par Fleet (GitOps).
 set -e
 SITE="${1:-lab-a}"     # usage : ./redeploy.sh [lab-a|lab-b]
 
@@ -36,8 +36,10 @@ done
 kubectl rollout status sts/vector -n logging --timeout=300s
 kubectl rollout status ds/fluent-bit -n logging --timeout=300s
 
-echo "== 6. Applis de test"
-kubectl apply -k apps/
+echo "== 6. Applis de test (deployees par Fleet : bundle demo-apps, overlay s1)"
+until kubectl get deploy app-file -n demo >/dev/null 2>&1; do
+  echo "   attente de Fleet (applis)..."; sleep 10
+done
 kubectl rollout status deploy/app-file -n demo --timeout=300s
 
 echo
