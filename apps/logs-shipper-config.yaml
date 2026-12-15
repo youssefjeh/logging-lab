@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logs-shipper-config
+  namespace: demo
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush 1
+        Log_Level warn
+
+    [INPUT]
+        Name tail
+        Tag file.transaction
+        Path /logs/transaction.log
+        Key message
+        Read_from_Head On
+        DB /state/transaction.db
+
+    [INPUT]
+        Name tail
+        Tag file.audit
+        Path /logs/audit.log
+        Key message
+        Read_from_Head On
+        DB /state/audit.db
+
+    [FILTER]
+        Name modify
+        Match file.transaction
+        Add log_type transaction
+
+    [FILTER]
+        Name modify
+        Match file.audit
+        Add log_type audit
+
+    [OUTPUT]
+        Name stdout
+        Match *
+        Format json_lines
+        json_date_key false
