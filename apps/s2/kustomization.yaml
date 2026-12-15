@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ..
+labels:
+  - pairs:
+      site: lab-b
+    includeTemplates: true
+    includeSelectors: false
+replicas:
+  - name: app-stdout
+    count: 3                 # le site B a plus de trafic : 3 replicas au lieu de 2

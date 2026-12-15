@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ..                       # reprend la base (le dossier parent)
+labels:
+  - pairs:
+      site: lab-a
+    includeTemplates: true   # le label va aussi sur les PODS
+    includeSelectors: false  # mais PAS dans les selectors (explication plus bas)

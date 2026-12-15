@@ -10,3 +10,4 @@ spec:
   paths:
     - vector/fleet
     - fluent-bit/fleet
+    - apps

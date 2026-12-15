@@ -1,0 +1,15 @@
+name: demo-apps
+defaultNamespace: demo
+
+helm:
+  takeOwnership: true        # adopte les objets deja crees a la main avec kubectl apply -k
+
+targetCustomizations:
+  - name: lab-a
+    clusterName: local       # dans le lab, notre cluster s'appelle "local"
+    kustomize:
+      dir: s1
+  - name: lab-b
+    clusterName: c-lab-b     # n'existe pas dans le lab : cette entree ne correspondra jamais
+    kustomize:
+      dir: s2
