@@ -1,0 +1,38 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-file
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: app-file
+  template:
+    metadata:
+      labels:
+        app: app-file
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.36
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              mkdir -p /logs
+              i=0
+              while true; do
+                i=$((i+1))
+                echo "$(date -Iseconds) TRX id=$i amount=$((i*10)) status=OK" >> /logs/transaction.log
+                if [ $((i % 3)) -eq 0 ]; then
+                  echo "$(date -Iseconds) AUDIT user=admin action=login id=$i" >> /logs/audit.log
+                fi
+                echo "app-file is alive (iteration $i)"
+                sleep 2
+              done
+          volumeMounts:
+            - name: logs
+              mountPath: /logs
+      volumes:
+        - name: logs
+          emptyDir: {}

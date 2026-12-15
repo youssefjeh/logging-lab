@@ -1,0 +1,30 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-stdout
+  namespace: demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: app-stdout
+  template:
+    metadata:
+      labels:
+        app: app-stdout
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.36
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              i=0
+              while true; do
+                i=$((i+1))
+                echo "{\"level\":\"info\",\"msg\":\"order created\",\"order_id\":$i,\"pod\":\"$HOSTNAME\"}"
+                if [ $((i % 5)) -eq 0 ]; then
+                  echo "ERROR payment timeout for order $i" >&2
+                fi
+                sleep 2
+              done
