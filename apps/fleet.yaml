@@ -4,6 +4,9 @@ defaultNamespace: demo
 helm:
   takeOwnership: true        # adopte les objets deja crees a la main avec kubectl apply -k
 
+correctDrift:
+  enabled: true
+
 targetCustomizations:
   - name: lab-a
     clusterName: local       # dans le lab, notre cluster s'appelle "local"
