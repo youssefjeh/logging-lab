@@ -69,6 +69,9 @@ customConfig:
       inputs: [by_type.app]
       bootstrap_servers: kafka-0.kafka.kafka.svc.cluster.local:9092
       topic: logs-app
+      message_timeout_ms: 0               # ne JAMAIS abandonner un message
+      librdkafka_options:
+        "queue.buffering.max.messages": "10000"   # petite file en memoire -> le surplus reste dans le buffer disque
       encoding:
         codec: json
       buffer:
@@ -81,6 +84,9 @@ customConfig:
       inputs: [by_type.audit]
       bootstrap_servers: kafka-0.kafka.kafka.svc.cluster.local:9092
       topic: logs-audit
+      message_timeout_ms: 0               # ne JAMAIS abandonner un message
+      librdkafka_options:
+        "queue.buffering.max.messages": "10000"   # petite file en memoire -> le surplus reste dans le buffer disque
       encoding:
         codec: json
       buffer:
@@ -93,6 +99,9 @@ customConfig:
       inputs: [by_type.cluster]
       bootstrap_servers: kafka-0.kafka.kafka.svc.cluster.local:9092
       topic: logs-cluster
+      message_timeout_ms: 0               # ne JAMAIS abandonner un message
+      librdkafka_options:
+        "queue.buffering.max.messages": "10000"   # petite file en memoire -> le surplus reste dans le buffer disque
       encoding:
         codec: json
       buffer:
