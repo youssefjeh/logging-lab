@@ -111,23 +111,15 @@ config:
 
   outputs: |
     [OUTPUT]
-        Name kafka
-        Alias kafka_app
-        Match app.*
-        Brokers kafka-0.kafka.kafka.svc.cluster.local:9092
-        Topics logs-app
-        Format json
-        Timestamp_Key @timestamp
+        Name http
+        Alias to_vector
+        Match *
+        Host vector.logging.svc
+        Port 8080
+        URI /
+        Format json_lines
+        Json_Date_Key fluentbit_time
+        Json_Date_Format iso8601
         Retry_Limit no_limits
         storage.total_limit_size 1G
 
-    [OUTPUT]
-        Name kafka
-        Alias kafka_cluster
-        Match_Regex ^(kube|node)\..*
-        Brokers kafka-0.kafka.kafka.svc.cluster.local:9092
-        Topics logs-cluster
-        Format json
-        Timestamp_Key @timestamp
-        Retry_Limit no_limits
-        storage.total_limit_size 1G

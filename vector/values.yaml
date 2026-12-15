@@ -1,0 +1,101 @@
+role: Aggregator          # StatefulSet + PVC (pour les buffers disque)
+replicas: 1
+
+persistence:
+  enabled: true
+  storageClassName: local-path
+  size: 5Gi
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+service:
+  ports:
+    - name: fluent-bit
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+
+customConfig:
+  data_dir: /vector-data-dir
+  api:
+    enabled: true
+    address: 127.0.0.1:8686
+
+  # ---------- ENTREES ----------
+  sources:
+    fluent_bit:
+      type: http_server
+      address: 0.0.0.0:8080
+      framing:
+        method: newline_delimited   # Fluent Bit envoie 1 JSON par ligne
+      decoding:
+        codec: json
+
+  # ---------- TRAITEMENTS ----------
+  transforms:
+    # 1) Classer chaque log
+    classify:
+      type: remap
+      inputs: [fluent_bit]
+      source: |
+        ns = string(.kubernetes.namespace_name) ?? ""
+        if exists(.log_type) {
+          .kind = "app_file"            # vient du sidecar
+        } else if ns == "demo" {
+          .kind = "app_stdout"          # stdout d'une appli
+          .log_type = "stdout"
+        } else {
+          .kind = "cluster"             # tout le reste
+        }
+
+    # 2) Aiguiller selon la classe
+    by_type:
+      type: route
+      inputs: [classify]
+      route:
+        audit:   '.log_type == "audit"'
+        app:     '.kind != "cluster" && .log_type != "audit"'
+        cluster: '.kind == "cluster"'
+
+  # ---------- SORTIES ----------
+  sinks:
+    kafka_app:
+      type: kafka
+      inputs: [by_type.app]
+      bootstrap_servers: kafka-0.kafka.kafka.svc.cluster.local:9092
+      topic: logs-app
+      encoding:
+        codec: json
+      buffer:
+        type: disk
+        max_size: 536870912        # 512 Mo sur le PVC
+        when_full: block
+
+    kafka_audit:
+      type: kafka
+      inputs: [by_type.audit]
+      bootstrap_servers: kafka-0.kafka.kafka.svc.cluster.local:9092
+      topic: logs-audit
+      encoding:
+        codec: json
+      buffer:
+        type: disk
+        max_size: 536870912
+        when_full: block
+
+    kafka_cluster:
+      type: kafka
+      inputs: [by_type.cluster]
+      bootstrap_servers: kafka-0.kafka.kafka.svc.cluster.local:9092
+      topic: logs-cluster
+      encoding:
+        codec: json
+      buffer:
+        type: disk
+        max_size: 536870912
+        when_full: block
