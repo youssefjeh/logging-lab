@@ -1,0 +1,133 @@
+# Un pod sur CHAQUE node, control-plane compris
+tolerations:
+  - operator: Exists
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# Dossier du node pour garder la position de lecture + le buffer disque
+extraVolumes:
+  - name: state
+    hostPath:
+      path: /var/lib/fluent-bit
+      type: DirectoryOrCreate
+extraVolumeMounts:
+  - name: state
+    mountPath: /var/lib/fluent-bit
+
+config:
+  service: |
+    [SERVICE]
+        Daemon Off
+        Flush 1
+        Log_Level info
+        Parsers_File /fluent-bit/etc/parsers.conf
+        HTTP_Server On
+        HTTP_Listen 0.0.0.0
+        HTTP_Port {{ .Values.metricsPort }}
+        Health_Check On
+        storage.path /var/lib/fluent-bit/storage
+        storage.sync normal
+
+  inputs: |
+    # 1) Logs des applis (namespace demo)
+    [INPUT]
+        Name tail
+        Alias app_containers
+        Tag app.*
+        Path /var/log/containers/*_demo_*.log
+        multiline.parser cri
+        DB /var/lib/fluent-bit/app.db
+        Mem_Buf_Limit 16MB
+        Skip_Long_Lines On
+        storage.type filesystem
+
+    # 2) Tous les autres conteneurs (sauf demo et logging, pour eviter une boucle)
+    [INPUT]
+        Name tail
+        Alias cluster_containers
+        Tag kube.*
+        Path /var/log/containers/*.log
+        Exclude_Path /var/log/containers/*_demo_*.log,/var/log/containers/*_logging_*.log
+        multiline.parser cri
+        DB /var/lib/fluent-bit/kube.db
+        Mem_Buf_Limit 16MB
+        Skip_Long_Lines On
+        storage.type filesystem
+
+    # 3) Logs systeme du node : sur kubeadm, kubelet et containerd ecrivent dans journald
+    [INPUT]
+        Name systemd
+        Alias node_journal
+        Tag node.journal
+        Path /var/log/journal
+        Systemd_Filter _SYSTEMD_UNIT=kubelet.service
+        Systemd_Filter _SYSTEMD_UNIT=containerd.service
+        Systemd_Filter_Type Or
+        Read_From_Tail On
+        DB /var/lib/fluent-bit/journal.db
+        storage.type filesystem
+
+  filters: |
+    # Ajoute namespace, pod, conteneur, labels (un filtre par prefixe de tag)
+    [FILTER]
+        Name kubernetes
+        Match app.*
+        Kube_Tag_Prefix app.var.log.containers.
+        Merge_Log On
+        Keep_Log On
+        Labels On
+        Annotations Off
+
+    [FILTER]
+        Name kubernetes
+        Match kube.*
+        Kube_Tag_Prefix kube.var.log.containers.
+        Merge_Log On
+        Keep_Log On
+        Labels On
+        Annotations Off
+
+    # journald : on ne garde que 4 champs, puis on les renomme
+    [FILTER]
+        Name record_modifier
+        Match node.journal
+        Allowlist_key MESSAGE
+        Allowlist_key _SYSTEMD_UNIT
+        Allowlist_key _HOSTNAME
+        Allowlist_key PRIORITY
+
+    [FILTER]
+        Name modify
+        Match node.journal
+        Rename MESSAGE log
+        Rename _SYSTEMD_UNIT unit
+        Rename _HOSTNAME node
+        Add log_source journal
+
+  outputs: |
+    [OUTPUT]
+        Name kafka
+        Alias kafka_app
+        Match app.*
+        Brokers kafka-0.kafka.kafka.svc.cluster.local:9092
+        Topics logs-app
+        Format json
+        Timestamp_Key @timestamp
+        Retry_Limit no_limits
+        storage.total_limit_size 1G
+
+    [OUTPUT]
+        Name kafka
+        Alias kafka_cluster
+        Match_Regex ^(kube|node)\..*
+        Brokers kafka-0.kafka.kafka.svc.cluster.local:9092
+        Topics logs-cluster
+        Format json
+        Timestamp_Key @timestamp
+        Retry_Limit no_limits
+        storage.total_limit_size 1G
